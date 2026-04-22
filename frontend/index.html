@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CPQ Chat</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">CPQ Assistant</div>
+      <div class="thread">
+        <span class="thread-label">thread</span>
+        <code id="thread-id"></code>
+        <button id="reset-btn" title="Start a new conversation">New</button>
+      </div>
+    </header>
+
+    <main id="messages" class="messages"></main>
+
+    <form id="composer" class="composer">
+      <textarea
+        id="input"
+        rows="2"
+        placeholder="Ask about service at an address, or say 'start an order'..."
+        autofocus
+      ></textarea>
+      <button id="send-btn" type="submit">Send</button>
+    </form>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

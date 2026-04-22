@@ -1,0 +1,33 @@
+{
+  "4770 Teel Pkwy, Frisco, TX 75036": {
+    "status": "AVAILABLE",
+    "products": [
+      { "tech": "FIBER", "speed": 500 }
+    ]
+  },
+  "105 Decker Court, Irving, Dallas County, Texas, 75062": {
+    "status": "AVAILABLE",
+    "products": [
+      { "tech": "COPPER", "speed": 100 }
+    ]
+  },
+  "9802 Willow Bend Dr, Houston, TX 77096": {
+    "status": "AVAILABLE",
+    "products": [
+      { "tech": "FIBER", "speed": 800 }
+    ]
+  },
+  "3118 Timber Ridge Ln, Dallas, TX 75229": {
+    "status": "AVAILABLE",
+    "products": [
+      { "tech": "FIBER", "speed": 1000 }
+    ]
+  },
+  "7423 Culebra Rd, San Antonio, TX 78251": {
+    "status": "AVAILABLE",
+    "products": [
+      { "tech": "FIBER",  "speed": 500 },
+      { "tech": "COPPER", "speed": 600 }
+    ]
+  }
+}
