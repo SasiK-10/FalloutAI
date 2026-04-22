@@ -29,12 +29,10 @@ from pydantic import BaseModel
 from langchain_core.messages import HumanMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-import graph as graph_module
+from graph import build_graph
 
 
 FRONTEND_DIR = ROOT / "frontend"
@@ -93,18 +91,9 @@ async def lifespan(app: FastAPI):
             f"{[t.name for t in live_mcp_tools]}"
         )
 
-        # Rebuild the graph with real tools (same pattern as run.py).
-        graph_module.mcp_tools = live_mcp_tools
-        graph_module.llm_with_tools = graph_module.llm.bind_tools(live_mcp_tools)
-
-        g = StateGraph(graph_module.CPQState)
-        g.add_node("agent", graph_module.agent_node)
-        g.add_node("tools", ToolNode(live_mcp_tools))
-        g.set_entry_point("agent")
-        g.add_conditional_edges("agent", tools_condition)
-        g.add_edge("tools", "agent")
-
-        app.state.live_app = g.compile(checkpointer=MemorySaver())
+        app.state.live_app = build_graph(
+            live_mcp_tools, checkpointer=MemorySaver()
+        )
         yield
 
 

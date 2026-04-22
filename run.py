@@ -7,10 +7,7 @@ from langchain_mcp_adapters.tools import load_mcp_tools
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-# Import the raw components from our graph file
-import graph as graph_module
-from langgraph.graph import StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
+from graph import build_graph
 from langgraph.checkpoint.memory import MemorySaver
 
 async def run_cpq_test():
@@ -28,27 +25,10 @@ async def run_cpq_test():
             live_mcp_tools = await load_mcp_tools(session)
             print(f"✅ Loaded {len(live_mcp_tools)} tools from MCP: {[t.name for t in live_mcp_tools]}")
 
-            # --- THE FIX: Rebuild the graph with the live tools ---
-            # 1. Update the LLM bindings in the graph module memory
-            graph_module.mcp_tools = live_mcp_tools
-            graph_module.llm_with_tools = graph_module.llm.bind_tools(live_mcp_tools)
-
-            # 2. Create a new ToolNode with the real MCP tools
-            live_tool_node = ToolNode(live_mcp_tools)
-
-            # 3. Re-compile the graph dynamically
-            g = StateGraph(graph_module.CPQState)
-            g.add_node("agent", graph_module.agent_node)
-            g.add_node("tools", live_tool_node)
-            g.set_entry_point("agent")
-            g.add_conditional_edges("agent", tools_condition)
-            g.add_edge("tools", "agent")
-
-            # 4. Compile with an in-memory checkpointer so the conversation
-            #    persists across turns in this process.
-            memory = MemorySaver()
-            live_app = g.compile(checkpointer=memory)
-            # --------------------------------------------------------
+            # Compile the graph with the live MCP tools and an in-memory
+            # checkpointer so the conversation persists across turns in
+            # this process.
+            live_app = build_graph(live_mcp_tools, checkpointer=MemorySaver())
 
             print("\n🤖 Starting Conversation...")
             print("-" * 50)
@@ -64,7 +44,6 @@ async def run_cpq_test():
                 state = {"messages": [HumanMessage(content=user_input)]}
                 order_submitted = False
 
-                # Run our newly compiled live_app with the checkpoint config
                 async for event in live_app.astream(state, config=config, stream_mode="updates"):
                     for node_name, node_state in event.items():
                         if "messages" in node_state:
@@ -85,6 +64,12 @@ async def run_cpq_test():
 
                 if order_submitted:
                     print("\n✅ Order complete. Ending session.")
+                    snapshot = live_app.get_state(config)
+                    print("\n📋 Final CPQState:")
+                    if snapshot and snapshot.values:
+                        for k, v in snapshot.values.items():
+                            if k != "messages":
+                                print(f"   {k}: {v!r}")
                     break
 
 if __name__ == "__main__":

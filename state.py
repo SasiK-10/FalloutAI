@@ -45,5 +45,7 @@ class CPQState(TypedDict, total=False):
     # --- Service qualification (SQE) ------------------------------------
     technology_preference: Optional[str]  # e.g. "fiber" or "copper"
     sqe_is_checked: bool
-    available_speeds: Optional[list]
-    selected_speed: Optional[str]
+    # Each entry is {"tech": "fiber"|"copper", "speed_mbps": int}.
+    available_products: Optional[list[dict]]
+    selected_technology: Optional[str]
+    selected_speed_mbps: Optional[int]

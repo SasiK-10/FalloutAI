@@ -5,13 +5,13 @@
       { "tech": "FIBER", "speed": 500 }
     ]
   },
-  "105 Decker Court, Irving, Dallas County, Texas, 75062": {
+  "105 Decker Court, Irving, Dallas County, TX 75062": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "COPPER", "speed": 100 }
     ]
   },
-  "9802 Willow Bend Dr, Houston, TX 77096": {
+  "7421 Frankford Rd,Dallas,TX 75252 ": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "FIBER", "speed": 800 }

@@ -38,13 +38,20 @@ class ServiceInput(BaseModel):
             "validate_address tool. Do NOT pass a raw user-supplied address."
         ),
     )
-    technology_preference: str = Field(
-        ...,
+    technology_preference: Optional[str] = Field(
+        None,
         description=(
-            "The access technology the customer is asking about. "
-            "Accepted values (case-insensitive): 'fiber' or 'copper'."
+            "Optional. The access technology the customer is asking about. "
+            "Accepted values (case-insensitive): 'fiber' or 'copper'. If "
+            "omitted, the tool returns every product available at the "
+            "address so the user can choose."
         ),
     )
+
+
+class ProductOffer(BaseModel):
+    tech: Literal["fiber", "copper"]
+    speed_mbps: int
 
 
 class ContactInput(BaseModel):
@@ -100,7 +107,14 @@ class OrderInput(BaseModel):
 # Result schemas (tool -> LLM + state reducer)
 # =============================================================================
 
-AddressErrorCode = Literal["network", "no_match", "schema_mismatch", "dispatch_failed"]
+AddressErrorCode = Literal[
+    "network",
+    "no_match",
+    "incomplete_input",
+    "mismatch",
+    "schema_mismatch",
+    "dispatch_failed",
+]
 
 
 class AddressResult(BaseModel):
@@ -124,6 +138,7 @@ class ServiceResult(BaseModel):
     ok: bool
     technology: Optional[Literal["fiber", "copper"]] = None
     available_speed_mbps: Optional[int] = None
+    products: Optional[list[ProductOffer]] = None
     message: str
     error_code: Optional[ServiceErrorCode] = None
 
