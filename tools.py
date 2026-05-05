@@ -1,18 +1,18 @@
+# tools.py
 """All MCP tools for the CPQ server — address validation, service
-availability, contact capture, and order submission. Every tool returns a
-Pydantic *Result model serialized as JSON; the custom tool node in graph.py
-parses those results and maps typed fields into CPQState.
+availability, contact capture, product selection, and order submission.
+Every tool returns a Pydantic *Result model serialized as JSON; the custom
+tool node in graph.py parses those results and maps typed fields into
+CPQState.
 """
 
 import json
 import os
 import re
-import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import anthropic
 import httpx
 from fastmcp import FastMCP
 
@@ -35,74 +35,181 @@ mcp = FastMCP("cpq-server")
 
 
 # =============================================================================
-# validate_address — LLM cleanup + Nominatim geocoding
+# validate_address — regex cleanup + Smarty (USPS-backed) validation
 # =============================================================================
 
-NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-USER_AGENT = "CPQ-Agent-Dev/1.0"
-CLEANER_MODEL = os.environ.get("CPQ_CLEANER_MODEL", "claude-haiku-4-5")
-_anthropic_client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY from env
+SMARTY_URL = "https://us-street.api.smarty.com/street-address"
 
-CLEANER_SYSTEM_PROMPT = (
-    "You normalize messy US addresses so they can be geocoded by Nominatim. "
-    "Rules:\n"
-    "- Strip apartment / unit / suite / floor / building suffixes "
-    "(e.g. 'Apt 5203', '#12', 'Unit B', 'Ste 400', 'Bldg 2').\n"
-    "- Keep street number + street name + city + state + ZIP when present.\n"
-    "- Expand common abbreviations only if confident (Pkwy -> Parkway is fine).\n"
-    "- DO NOT invent street numbers, cities, states, or ZIPs.\n"
-    "- Return ONLY the cleaned address on a single line. No explanation, "
-    "no quotes, no prefixes, no trailing punctuation."
+
+# Matches apt/unit/suite/floor/bldg designators anywhere in the string, with
+# an optional leading comma. Handles "Apt 5203", "# 12", "Unit B", "Ste 400",
+# "Bldg 2", "Floor 3", "Apartment 4B", etc.
+_APT_RE = re.compile(
+    r"""
+    \s*(?:,\s*)?
+    (?:
+        \#\s*\w+
+      | (?:apt|apartment|unit|ste|suite|bldg|building|fl|floor)
+        \.?\s*\#?\s*\w+
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
 
 
-def _clean_address_with_llm(raw: str) -> str:
-    """Normalize a messy address via an LLM before sending to Nominatim.
+# Full state name -> USPS 2-letter abbreviation. Applied inside _clean_address
+# so users can type "Texas" / "california" / "new york" and still pass the
+# Layer 1 pre-flight regex, which is anchored on a 2-letter state token. Keys
+# are lowercased and multi-word names use a single space; the replacement
+# regex below is (?i) and accepts any run of whitespace between the words.
+_STATE_NAME_TO_ABBREV = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR",
+    "california": "CA", "colorado": "CO", "connecticut": "CT", "delaware": "DE",
+    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+    "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS",
+    "kentucky": "KY", "louisiana": "LA", "maine": "ME", "maryland": "MD",
+    "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+    "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+    "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI",
+    "south carolina": "SC", "south dakota": "SD", "tennessee": "TN",
+    "texas": "TX", "utah": "UT", "vermont": "VT", "virginia": "VA",
+    "washington": "WA", "west virginia": "WV", "wisconsin": "WI", "wyoming": "WY",
+    "district of columbia": "DC",
+}
+# Longest-first ordering so "new hampshire" beats "new" / "hampshire" and
+# "north carolina" beats "north" alone. Inner whitespace is \s+ so "new\tyork"
+# and "New  York" both normalize. Only runs when immediately followed by
+# whitespace/comma/period + a 5-digit ZIP — that anchor keeps bare words
+# like "georgia" in casual chat from being rewritten to "GA".
+_STATE_NAME_ALTERNATION = "|".join(
+    re.escape(name).replace(r"\ ", r"\s+")
+    for name in sorted(_STATE_NAME_TO_ABBREV.keys(), key=len, reverse=True)
+)
+_STATE_NAME_RE = re.compile(
+    rf"\b({_STATE_NAME_ALTERNATION})\b(?=[,\s.]+\d{{5}}\b)",
+    re.IGNORECASE,
+)
 
-    Falls back to the raw string on any failure so the happy path is never
-    blocked by the cleaner.
+
+def _substitute_state_names(text: str) -> str:
+    """Rewrite full state names to 2-letter USPS abbreviations in-place.
+
+    "Dallas texas 75202" -> "Dallas TX 75202". Only substitutes when the
+    state name sits immediately before a 5-digit ZIP (the same anchor
+    Layer 1 uses for extraction), so casual mentions of "georgia" or
+    "washington" in non-address prose are left alone.
     """
-    try:
-        resp = _anthropic_client.messages.create(
-            model=CLEANER_MODEL,
-            max_tokens=120,
-            temperature=0,
-            system=CLEANER_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": raw}],
-        )
-        cleaned = ""
-        for block in resp.content:
-            if getattr(block, "type", None) == "text":
-                cleaned = block.text.strip()
-                break
-        return cleaned or raw
-    except Exception as exc:
-        print(
-            f"[cpq-server] address cleaner failed ({exc}); using raw input",
-            file=sys.stderr,
-        )
+    def _repl(m: re.Match) -> str:
+        key = re.sub(r"\s+", " ", m.group(1).lower())
+        return _STATE_NAME_TO_ABBREV.get(key, m.group(1))
+    return _STATE_NAME_RE.sub(_repl, text)
+
+
+def _clean_address(raw: str) -> str:
+    """Strip apt/unit/suite designators; collapse incidental whitespace;
+    rewrite full state names to 2-letter USPS abbreviations.
+
+    Deterministic — never invents, reorders, or substitutes any field
+    other than full-state-name -> abbreviation (a lossless rewrite).
+    """
+    if not raw:
         return raw
+    cleaned = _APT_RE.sub("", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r",\s*,", ",", cleaned)
+    cleaned = re.sub(r",\s*$", "", cleaned)
+    cleaned = _substitute_state_names(cleaned)
+    return cleaned.strip()
 
 
-# Pre-flight parsers: pull the two canonical fields we verify against
-# whatever Nominatim returns. House number lives at the start of the
-# cleaned string, ZIP is the last 5-digit token.
+# Pre-flight parsers: pull the three canonical fields we verify against
+# Smarty's structured response. House number lives at the start of the
+# cleaned string; state is the 2-letter token immediately before the last
+# 5-digit ZIP; ZIP is the last 5-digit token. We anchor on the last ZIP
+# (rather than the first) so incidental 5-digit suffixes like a trailing
+# phone fragment can't knock the state/ZIP pair off the tail of the input.
 _USER_HOUSE_RE = re.compile(r"^\s*(\d+)\b")
 _USER_ZIP_RE = re.compile(r"\b(\d{5})\b")
+# State must be a 2-letter word immediately followed by commas/whitespace/
+# periods and then a 5-digit ZIP. The lookahead keeps us from matching
+# street-suffix tokens ("Ct", "Rd", "NW") that aren't followed by a ZIP.
+_USER_STATE_RE = re.compile(r"\b([A-Za-z]{2})\b(?=[,\s.]+\d{5}\b)")
 
 
-def _extract_user_parts(cleaned: str) -> tuple[str | None, str | None]:
-    """Pull (house_number, zip) from the cleaned user-supplied address."""
+def _extract_user_parts(
+    cleaned: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Pull (house_number, zip, state) from the cleaned user-supplied address."""
     house_match = _USER_HOUSE_RE.search(cleaned or "")
     zip_matches = _USER_ZIP_RE.findall(cleaned or "")
+    state_matches = _USER_STATE_RE.findall(cleaned or "")
     house = house_match.group(1) if house_match else None
     zipcode = zip_matches[-1] if zip_matches else None
-    return house, zipcode
+    state = state_matches[-1] if state_matches else None
+    return house, zipcode, state
+
+
+def _smarty_lookup(address: str) -> list[dict]:
+    """Call the Smarty US Street API (match=strict) with a freeform address.
+
+    Returns the parsed candidates list — an empty list means Smarty could
+    not find a USPS-deliverable address matching the input. Raises
+    httpx.HTTPError on network failures or non-2xx responses; callers map
+    that to error_code='network'. The SMARTY_EMBEDDED_KEY env var is
+    loaded from .env at server startup (server.py calls load_dotenv()
+    before importing tools), so this is a plain os.environ read.
+    """
+    key = os.environ.get("SMARTY_EMBEDDED_KEY")
+    if not key:
+        raise RuntimeError(
+            "SMARTY_EMBEDDED_KEY is missing from environment. Add it to .env."
+        )
+    resp = httpx.get(
+        SMARTY_URL,
+        params={
+            "key": key,
+            "street": address,
+            "candidates": 1,
+            "match": "strict",
+        },
+        # Smarty's embedded-key auth requires a Referer header to match
+        # the host whitelist configured in the Smarty dashboard.
+        headers={"Referer": "http://localhost"},
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 @mcp.tool
 def validate_address(payload: AddressInput) -> str:
-    """Validate and geocode a raw address via the Nominatim OpenStreetMap API.
+    """Validate a raw US address against USPS delivery-point data (via Smarty).
+
+    Call this tool to move `raw_address` and `validated_address` off None
+    and set `address_is_valid=True` in CPQState. The user must supply a
+    complete US address (house number, street, city, 2-letter state,
+    5-digit ZIP). Apartment / unit / suite / floor designators are
+    stripped before lookup — USPS validates buildings, not units — so a
+    clean street-address match is a complete success.
+
+    How to react to the result:
+    - ok=True: state now holds the canonical USPS form in
+      `validated_address`. Pass that value verbatim to
+      `check_service_availability` next.
+    - error_code='incomplete_input': the user's address is missing one
+      or more of house number, 2-letter state, or 5-digit ZIP. The
+      `message` field names which are missing — ask the user for
+      exactly those pieces and re-call the tool.
+    - error_code='no_match': USPS has no such address. Ask the user to
+      double-check house number, street, city, state, and ZIP and
+      re-send the full address. Do NOT retry with the same values.
+    - error_code='mismatch': one or more of house number, ZIP, or state
+      disagree with USPS's record for that street. The `message` names
+      which field(s) conflict — ask the user to re-confirm those
+      specific fields. Do NOT retry with the same values.
+    - error_code='network': transient failure. Safe to retry once.
 
     GUARDRAIL — READ CAREFULLY:
     This tool MUST be called FIRST whenever the user provides an address.
@@ -115,17 +222,20 @@ def validate_address(payload: AddressInput) -> str:
 
     The user must supply a complete address: house number, street, city,
     state (2-letter), and 5-digit ZIP. This tool refuses to accept
-    addresses where Nominatim's house_number or postcode differ from the
-    user's input, so silent "closest match" substitutions cannot slip
-    through.
+    addresses where Smarty's primary_number, zipcode, or state_abbreviation
+    differs from the user's input, so silent "closest match"
+    substitutions (which Smarty performs for ZIP and state when the
+    input still resolves to a deliverable address) cannot slip through.
     """
-    cleaned = _clean_address_with_llm(payload.address)
+    cleaned = _clean_address(payload.address)
 
-    # Layer 1 — pre-flight: require house number AND ZIP in the cleaned input.
-    user_house, user_zip = _extract_user_parts(cleaned)
+    # Layer 1 — pre-flight: require house number, 2-letter state, AND ZIP.
+    user_house, user_zip, user_state = _extract_user_parts(cleaned)
     missing = []
     if user_house is None:
         missing.append("house number")
+    if user_state is None:
+        missing.append("state (2-letter code)")
     if user_zip is None:
         missing.append("5-digit ZIP code")
     if missing:
@@ -135,27 +245,14 @@ def validate_address(payload: AddressInput) -> str:
             message=(
                 f"The address is missing: {', '.join(missing)}. Please "
                 "provide the FULL address including house number, street, "
-                "city, state (2-letter), and 5-digit ZIP code."
+                "city, state (2-letter code), and 5-digit ZIP code."
             ),
             error_code="incomplete_input",
         ).model_dump_json()
 
-    # Layer 2 — geocode with structured-detail response so we can verify.
+    # Layer 2 — USPS-backed validation via Smarty (match=strict).
     try:
-        resp = httpx.get(
-            NOMINATIM_URL,
-            params={
-                "q": cleaned,
-                "format": "json",
-                "limit": 1,
-                "addressdetails": 1,
-                "countrycodes": "us",
-            },
-            headers={"User-Agent": USER_AGENT},
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        results = resp.json()
+        candidates = _smarty_lookup(cleaned)
     except httpx.HTTPError as exc:
         return AddressResult(
             ok=False,
@@ -167,45 +264,61 @@ def validate_address(payload: AddressInput) -> str:
             error_code="network",
         ).model_dump_json()
 
-    if not results:
+    if not candidates:
         return AddressResult(
             ok=False,
             cleaned_input=cleaned,
             message=(
-                f"No results were found for the provided address (normalized to "
-                f"'{cleaned}'). Please verify and provide a complete, exact "
-                "address (house number, street, city, state, ZIP)."
+                f"No deliverable USPS address was found for the provided "
+                f"input (normalized to '{cleaned}'). Please verify the "
+                "house number, street, city, state, and ZIP and re-send "
+                "the full address."
             ),
             error_code="no_match",
         ).model_dump_json()
 
-    top = results[0]
-    display_name = top.get("display_name", "").strip()
-    address_parts = top.get("address") or {}
-    nom_house = address_parts.get("house_number")
-    nom_zip = address_parts.get("postcode")
+    top = candidates[0]
+    comps = top.get("components") or {}
+    smarty_house = comps.get("primary_number")
+    smarty_zip = comps.get("zipcode")
+    smarty_state = comps.get("state_abbreviation")
+    # Build the display string as "{delivery_line_1}, {last_line}" —
+    # that's already the human-typed layout the downstream PII masker's
+    # regexes expect ("105 Decker Ct, Irving TX 75062-2767"), so no
+    # rebuild from raw components is needed.
+    display_name = ", ".join(
+        part
+        for part in (
+            (top.get("delivery_line_1") or "").strip(),
+            (top.get("last_line") or "").strip(),
+        )
+        if part
+    )
 
-    # Layer 3 — refuse silent substitutions: Nominatim's house_number and
-    # postcode MUST match the values the user supplied.
-    mismatches = []
-    if nom_house != user_house:
-        mismatches.append(
-            f"house number (you provided '{user_house}', "
-            f"we could only verify '{nom_house or 'no exact match'}')"
-        )
-    if nom_zip != user_zip:
-        mismatches.append(
-            f"ZIP code (you provided '{user_zip}', "
-            f"we could only verify '{nom_zip or 'no exact match'}')"
-        )
-    if mismatches:
+    # Layer 3 — refuse silent substitutions. Smarty silently "corrects"
+    # the ZIP and the state when the input still resolves to a deliverable
+    # address (e.g. wrong ZIP for the right street; wrong state for the
+    # right city+ZIP). Layer 3 catches that by comparing Smarty's canonical
+    # primary_number / zipcode / state_abbreviation against the user's
+    # input. Mismatch messages name the FIELD but never echo the raw
+    # digits the user or Smarty returned — bare 5-digit ZIP or 2-letter
+    # state tokens can otherwise slip through the PII masker.
+    mismatch_fields = []
+    if smarty_house != user_house:
+        mismatch_fields.append("house number")
+    if smarty_zip != user_zip:
+        mismatch_fields.append("ZIP code")
+    if (smarty_state or "").upper() != user_state.upper():
+        mismatch_fields.append("state")
+    if mismatch_fields:
         return AddressResult(
             ok=False,
             cleaned_input=cleaned,
             message=(
                 "The address you provided could not be verified exactly. "
-                f"Mismatch in: {'; '.join(mismatches)}. Please double-check "
-                "your house number and ZIP code and resend the full address."
+                f"Mismatch in: {', '.join(mismatch_fields)}. Please "
+                "double-check your house number, state, and ZIP code and "
+                "resend the full address."
             ),
             error_code="mismatch",
         ).model_dump_json()
@@ -285,7 +398,38 @@ def _record_products(record: dict) -> list[ProductOffer]:
 
 @mcp.tool
 def check_service_availability(payload: ServiceInput) -> str:
-    """Check whether a given access technology is available at a validated address.
+    """Check which access technologies (fiber / copper) are sold at a validated address.
+
+    Call this tool after `validate_address` succeeds, to populate
+    `available_products` in CPQState and flip `sqe_is_checked=True`.
+    This is the step that tells the agent what the user is allowed to
+    choose from.
+
+    When to use each mode:
+    - Omit `technology_preference` when the user has NOT said fiber or
+      copper yet. The result's products list becomes the menu of offers
+      to show the user.
+    - Pass `technology_preference='fiber'` or `'copper'` only when the
+      user has explicitly stated that preference. The result confirms
+      the single tech/speed or tells you it isn't sold here.
+
+    How to react to the result:
+    - ok=True with a `products` list: state now holds every offer at
+      this address. Present the list to the user, ask them to pick one,
+      then call `select_product` with their choice.
+    - ok=True with a single `technology` + `available_speed_mbps`: the
+      preferred tech is sold here at that speed. Confirm with the user,
+      then call `select_product`.
+    - error_code='no_record': the address is outside the serviceable
+      footprint — no product can be sold here. Tell the user honestly;
+      do NOT proceed to `select_product` or `submit_order`.
+    - error_code='not_available': the requested tech is not offered at
+      this address, but others may be. The `message` lists which
+      technologies ARE available — offer those to the user and re-call
+      (either without `technology_preference` or with the user's new
+      choice).
+    - error_code='unsupported_tech': `technology_preference` was neither
+      'fiber' nor 'copper'. Ask the user to pick one of those two.
 
     GUARDRAIL — READ CAREFULLY:
     This tool MUST NEVER be called unless the address has ALREADY been
@@ -378,9 +522,38 @@ def check_service_availability(payload: ServiceInput) -> str:
 # capture_contact — echo verified contact info; tool node writes to state
 # =============================================================================
 
+# Loose email shape — something, @, something, dot, something. Does not
+# attempt full RFC 5322 compliance; it just rejects obvious typos like
+# "foo", "foo@bar", "@bar.com" so the LLM is forced to re-ask the user.
+_EMAIL_RE = re.compile(r"^\S+@\S+\.\S+$")
+
+
 @mcp.tool
 def capture_contact(payload: ContactInput) -> str:
-    """Record the customer's contact info (name, email, phone) into CPQ state.
+    """Record the customer's name, email, and phone into CPQ state.
+
+    Call this tool once the user has provided ALL THREE fields. A
+    successful call is the only way `contact_name`, `contact_email`,
+    and `contact_phone` move off None in CPQState — no tool writes
+    them partially, so collect all three in conversation before
+    calling.
+
+    Accepted input shapes:
+    - contact_name: any non-empty string (accepted verbatim).
+    - contact_phone: any US phone in any common format —
+      "(555) 123-4567", "555-123-4567", "555.123.4567", or
+      "5551234567". Must contain exactly 10 digits after punctuation
+      is stripped.
+    - contact_email: must contain an '@' and a dot in the domain.
+
+    How to react to the result:
+    - ok=True: all three fields are now in state. The only remaining
+      step is to present the order summary, get the user's explicit
+      confirmation, and call `submit_order`.
+    - error_code='invalid_format': either the phone or the email
+      failed validation. The `message` names which. Ask the user to
+      re-provide that specific field, then re-call the tool with all
+      three fields (including the two that were already fine).
 
     GUARDRAIL — READ CAREFULLY:
     Call this tool ONCE you have collected all three fields (name, email,
@@ -388,6 +561,29 @@ def capture_contact(payload: ContactInput) -> str:
     partial values, or guessed fields. The tool node will map these fields
     into CPQState so subsequent steps can see them.
     """
+    # Phone: strip every non-digit so "(555) 123-4567", "555-123-4567",
+    # "555.123.4567" and "5551234567" all pass the same 10-digit check.
+    phone_digits = re.sub(r"\D", "", payload.contact_phone or "")
+    if len(phone_digits) != 10:
+        return ContactResult(
+            ok=False,
+            message=(
+                "The phone number must contain exactly 10 digits. "
+                "Please ask the user to re-send a valid US phone number."
+            ),
+            error_code="invalid_format",
+        ).model_dump_json()
+
+    if not _EMAIL_RE.match((payload.contact_email or "").strip()):
+        return ContactResult(
+            ok=False,
+            message=(
+                "The email address doesn't look valid (needs an '@' and a "
+                "domain with a dot). Please ask the user to re-send it."
+            ),
+            error_code="invalid_format",
+        ).model_dump_json()
+
     return ContactResult(
         ok=True,
         contact_name=payload.contact_name,
@@ -406,7 +602,36 @@ def capture_contact(payload: ContactInput) -> str:
 
 @mcp.tool
 def select_product(payload: SelectionInput) -> str:
-    """Record the user's chosen technology + speed from the available offers.
+    """Record the user's chosen (technology, speed) pair into CPQ state.
+
+    Call this tool once the user has explicitly picked a tech + speed
+    from the `available_products` in CPQState. A successful call
+    populates `selected_technology` and `selected_speed_mbps`, which
+    are required preconditions for `submit_order`.
+
+    The (technology, speed_mbps) pair you pass MUST exactly match one
+    of the entries in `available_products` — the tool node checks this
+    before dispatch and will BLOCK the call with "not among the
+    available_products offered" if the pair is anything other than
+    what was offered. If the user asks for a speed or tech that isn't
+    on offer, do NOT call this tool; instead show them the real offers
+    and let them pick again.
+
+    How to react to the result:
+    - ok=True: state now holds the chosen tech and speed. Move on to
+      `capture_contact` if contact fields are still None; otherwise
+      present the full order summary for user confirmation and then
+      call `submit_order`.
+    - error_code='unsupported_tech': `technology` was neither 'fiber'
+      nor 'copper'. Re-confirm the user's choice against
+      `available_products` and re-call.
+    - error_code='invalid_speed': `speed_mbps` was missing, non-
+      integer, or non-positive. Re-confirm the user's chosen speed
+      and re-call as a plain integer (no "Mbps" suffix).
+
+    This tool only records the choice; re-calling it overwrites the
+    prior selection, which is fine if the user changes their mind
+    before order submission.
 
     GUARDRAIL — READ CAREFULLY:
     Call this tool ONCE `check_service_availability` has returned offers
@@ -454,7 +679,33 @@ ORDERS_PATH = Path(__file__).parent / "orders_mock.json"
 
 @mcp.tool
 def submit_order(payload: OrderInput) -> str:
-    """Persist a finalized CPQ order to the local orders_mock.json file.
+    """Finalize and persist the customer's CPQ order.
+
+    Call this tool as the LAST step of the flow, AFTER every CPQState
+    field (validated_address, selected_technology, selected_speed_mbps,
+    contact_name, contact_email, contact_phone) is populated AND the
+    user has explicitly confirmed (e.g. "yes", "confirm", "submit") a
+    summary you presented to them. A successful call mints a new
+    order_id and commits the order.
+
+    Every argument you pass MUST echo the corresponding CPQState value
+    character-for-character:
+    - `validated_address` == state's `validated_address`
+    - `technology` == state's `selected_technology`
+    - `speed_mbps` == state's `selected_speed_mbps`
+    - `contact_name` / `contact_email` / `contact_phone` == state's
+      matching fields
+    The tool node rejects mismatches before dispatch — do NOT invent,
+    paraphrase, or reformat any field.
+
+    How to react to the result:
+    - ok=True: the result includes a new `order_id` and
+      `submitted_at` timestamp. Give the user ONE short thank-you
+      message that includes the order_id, then stop asking questions
+      — the flow is complete.
+    - error_code='persist_failed': the order could not be saved on
+      the server side. Apologize to the user, report that submission
+      failed, and wait for their direction — do NOT silently retry.
 
     GUARDRAIL — READ CAREFULLY:
     This tool MUST NEVER be called until ALL of the following are true:

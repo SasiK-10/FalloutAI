@@ -1,10 +1,12 @@
+# server.py
 """FastMCP server entry point. Loads env, imports the tools module
 (which registers every @mcp.tool with the server), and runs over stdio.
 """
 
 from dotenv import load_dotenv
-# Must run before importing tools — validate_address constructs an
-# Anthropic client at import time, which reads ANTHROPIC_API_KEY.
+# Load .env before importing tools so any env-driven config (e.g. a future
+# API key for a geocoder or a paid validation backend) is available at
+# tool-module import time.
 load_dotenv()
 
 from tools import mcp  # noqa: E402  (import after load_dotenv on purpose)

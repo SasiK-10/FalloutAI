@@ -1,3 +1,4 @@
+# state.py
 """LangGraph state schema for the CPQ orchestrator.
 
 Defines `CPQState`, a TypedDict that tracks the running conversation plus
@@ -38,6 +39,12 @@ class CPQState(TypedDict, total=False):
     contact_phone: Optional[str]
 
     # --- Address (raw user input → validated display_name) --------------
+    # Both raw_address and validated_address hold the PII-MASKED form of
+    # their respective values (tokens like [STREET_ADDRESS_xxxx]). They are
+    # LLM-facing — they appear in the rendered state block and are copied
+    # verbatim into tool calls, where the dispatcher unmasks before the
+    # backend tool runs. Do not log or export these fields expecting the
+    # literal user-typed string; the real values live only in the PII vault.
     raw_address: Optional[str]
     validated_address: Optional[str]
     address_is_valid: bool

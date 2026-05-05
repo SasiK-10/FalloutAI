@@ -1,3 +1,4 @@
+# nodes/tools.py
 """Tool dispatcher node.
 
 The node reads the last AIMessage's ``tool_calls``, enforces ordering
@@ -11,7 +12,9 @@ returns one ToolMessage per call containing only the human-prose
 from typing import Callable
 
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableConfig
 
+from pii_vault import mask_pii, unmask_pii
 from schemas import (
     AddressResult,
     ContactResult,
@@ -28,6 +31,25 @@ def _blocked(tool_name: str, tool_call_id: str, reason: str) -> ToolMessage:
         tool_call_id=tool_call_id,
         name=tool_name,
     )
+
+
+def _coerce_int(value) -> int | None:
+    """Best-effort int coercion for precondition comparisons.
+
+    The LLM is supposed to emit integers per the tool schema, but in
+    practice it occasionally emits strings like ``"1000"``. Coerce so a
+    string mismatch doesn't block an otherwise-valid selection.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 def _inputs(tool_args: dict) -> dict:
@@ -82,7 +104,12 @@ def _precondition_check(
     """
     inputs = _inputs(tool_args)
 
-    if tool_name in {"validate_address", "capture_contact"}:
+    if tool_name == "validate_address":
+        # Commit raw_address BEFORE dispatch so retries after a Nominatim
+        # exception or network error still leave a trace of what was tried.
+        return True, "", {"raw_address": inputs.get("address")}
+
+    if tool_name == "capture_contact":
         return True, "", {}
 
     if tool_name == "check_service_availability":
@@ -105,7 +132,10 @@ def _precondition_check(
         if not products:
             return False, "no products are available to select from", {}
         tech_arg = (inputs.get("technology") or "").strip().lower()
-        speed_arg = inputs.get("speed_mbps")
+        # Coerce speed_mbps to int in case the LLM emits "1000" (string)
+        # despite the integer schema — Pydantic would accept either at the
+        # tool boundary, but this precondition runs BEFORE Pydantic.
+        speed_arg = _coerce_int(inputs.get("speed_mbps"))
         match = next(
             (
                 p
@@ -145,7 +175,7 @@ def _precondition_check(
                 {},
             )
         tech_arg = (inputs.get("technology") or "").strip().lower()
-        speed_arg = inputs.get("speed_mbps")
+        speed_arg = _coerce_int(inputs.get("speed_mbps"))
         if tech_arg != state.get("selected_technology"):
             return (
                 False,
@@ -170,25 +200,44 @@ def _precondition_check(
 
 
 def _apply_result(
-    tool_name: str, tool_args: dict, result_json: str
+    tool_name: str, tool_args: dict, result_json: str, thread_id: str
 ) -> tuple[str, dict]:
-    """Parse a tool's JSON result and return ``(prose_message, updates)``."""
+    """Parse a tool's JSON result, mask PII per-field, return ``(prose, updates)``.
+
+    Masking runs on each parsed string field standalone rather than on the
+    whole JSON blob, because Presidio's spaCy NER fails to detect entities
+    wrapped in JSON punctuation — quote/colon glue breaks tokenization and
+    names like ``"Jimmy carter"`` inside ``"contact_name":"Jimmy carter"``
+    are never tagged. Parsing first gives Presidio clean standalone values.
+    """
     inputs = _inputs(tool_args)
 
     if tool_name == "validate_address":
         result = AddressResult.model_validate_json(result_json)
-        # raw_address always reflects the most recent attempt so the agent
-        # can narrate "you said X, which I normalized to Y" across retries.
-        updates: dict = {"raw_address": inputs.get("address")}
+        if result.validated_address:
+            result.validated_address = mask_pii(
+                thread_id, result.validated_address
+            )
+        if result.cleaned_input:
+            result.cleaned_input = mask_pii(thread_id, result.cleaned_input)
+        result.message = mask_pii(thread_id, result.message)
+        # raw_address is committed in _precondition_check's pre_updates so
+        # it persists even if the tool dispatch raises.
+        updates: dict = {}
         if result.ok:
             updates["validated_address"] = result.validated_address
             updates["address_is_valid"] = True
         else:
+            # Clear any stale validated_address from a prior successful
+            # attempt so the rendered state doesn't show
+            # "address_is_valid=False" alongside a lingering valid address.
+            updates["validated_address"] = None
             updates["address_is_valid"] = False
         return result.message, updates
 
     if tool_name == "check_service_availability":
         result = ServiceResult.model_validate_json(result_json)
+        result.message = mask_pii(thread_id, result.message)
         updates = {"sqe_is_checked": True}
         if result.ok:
             if result.products is not None:
@@ -210,33 +259,61 @@ def _apply_result(
 
     if tool_name == "select_product":
         result = SelectionResult.model_validate_json(result_json)
-        updates = {}
+        result.message = mask_pii(thread_id, result.message)
         if result.ok:
-            updates["selected_technology"] = result.technology
-            updates["selected_speed_mbps"] = result.speed_mbps
+            updates = {
+                "selected_technology": result.technology,
+                "selected_speed_mbps": result.speed_mbps,
+            }
+        else:
+            # Clear any prior selection so a failed retry doesn't leave a
+            # stale (tech, speed) pair visible to the agent.
+            updates = {"selected_technology": None, "selected_speed_mbps": None}
         return result.message, updates
 
     if tool_name == "capture_contact":
         result = ContactResult.model_validate_json(result_json)
-        updates = {}
+        if result.contact_name:
+            result.contact_name = mask_pii(thread_id, result.contact_name)
+        if result.contact_email:
+            result.contact_email = mask_pii(thread_id, result.contact_email)
+        if result.contact_phone:
+            result.contact_phone = mask_pii(thread_id, result.contact_phone)
+        result.message = mask_pii(thread_id, result.message)
         if result.ok:
-            updates["contact_name"] = result.contact_name
-            updates["contact_email"] = result.contact_email
-            updates["contact_phone"] = result.contact_phone
+            updates = {
+                "contact_name": result.contact_name,
+                "contact_email": result.contact_email,
+                "contact_phone": result.contact_phone,
+            }
+        else:
+            # Clear partial contact values on failure so a retry starts fresh.
+            updates = {
+                "contact_name": None,
+                "contact_email": None,
+                "contact_phone": None,
+            }
         return result.message, updates
 
     if tool_name == "submit_order":
         result = OrderResult.model_validate_json(result_json)
+        result.message = mask_pii(thread_id, result.message)
         return result.message, {}
 
     return f"(no handler for tool {tool_name})", {}
 
 
-def make_tool_node(mcp_tools_list) -> Callable[[CPQState], dict]:
+def make_tool_node(
+    mcp_tools_list,
+) -> Callable[[CPQState, RunnableConfig], dict]:
     """Build an async tool node bound to the given live MCP tool list."""
     tools_by_name = {t.name: t for t in mcp_tools_list}
 
-    async def tool_node(state: CPQState) -> dict:
+    async def tool_node(state: CPQState, config: RunnableConfig) -> dict:
+        # thread_id is the key into the PII vault. LangGraph always puts it
+        # under configurable when a checkpointer is attached.
+        thread_id = config["configurable"]["thread_id"]
+
         last = state["messages"][-1]
         tool_calls = getattr(last, "tool_calls", None) or []
 
@@ -273,7 +350,12 @@ def make_tool_node(mcp_tools_list) -> Callable[[CPQState], dict]:
                 continue
 
             try:
-                raw_result = await tool.ainvoke(tool_args)
+                # Unmask tokens back to real PII before the backend tool
+                # sees them. Do NOT mask the raw JSON blob here — masking
+                # happens per-field inside _apply_result after parsing,
+                # because Presidio's NER fails on JSON-wrapped values.
+                raw_args = unmask_pii(thread_id, tool_args)
+                raw_result = await tool.ainvoke(raw_args)
                 result_json = _extract_text(raw_result)
             except Exception as exc:
                 tool_messages.append(
@@ -288,7 +370,9 @@ def make_tool_node(mcp_tools_list) -> Callable[[CPQState], dict]:
                 )
                 continue
 
-            prose, updates = _apply_result(tool_name, tool_args, result_json)
+            prose, updates = _apply_result(
+                tool_name, tool_args, result_json, thread_id
+            )
             state_updates.update(updates)
             tool_messages.append(
                 ToolMessage(

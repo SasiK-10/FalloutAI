@@ -1,3 +1,4 @@
+# nodes/agent.py
 """Agent node: one LLM turn over state + history."""
 
 from langchain_anthropic import ChatAnthropic

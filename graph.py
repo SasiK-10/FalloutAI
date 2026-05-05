@@ -1,3 +1,4 @@
+# graph.py
 """LangGraph orchestrator for the CPQ assistant.
 
 Shape:

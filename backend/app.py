@@ -1,14 +1,16 @@
+# backend/app.py
 """FastAPI backend for the CPQ chat frontend.
 
 Wraps the existing LangGraph app in a long-lived HTTP server:
   - On startup: spawn the MCP server subprocess, load tools, compile the
-    graph once with a MemorySaver checkpointer, stash on `app.state`.
+    graph once with an AsyncRedisSaver checkpointer, stash on `app.state`.
   - On shutdown: tear down the MCP session + subprocess cleanly.
   - POST /chat        run one turn on a given thread_id.
   - GET  /history/:id return the full message history for a thread_id.
   - GET  /             serve the static frontend.
 """
 
+import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -28,11 +30,13 @@ from pydantic import BaseModel
 
 from langchain_core.messages import HumanMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from graph import build_graph
+from langfuse_setup import flush as flush_langfuse, with_tracing
+from pii_vault import mask_pii, unmask_pii
 
 
 FRONTEND_DIR = ROOT / "frontend"
@@ -67,12 +71,14 @@ def _serialize_message(msg) -> dict | None:
     return None
 
 
-def _history_for_thread(live_app, thread_id: str) -> list[dict]:
-    """Pull saved messages out of MemorySaver for a thread and serialize them."""
+async def _history_for_thread(live_app, thread_id: str) -> list[dict]:
+    """Pull saved messages out of the Redis checkpointer for a thread and serialize."""
     config = {"configurable": {"thread_id": thread_id}}
-    snapshot = live_app.get_state(config)
+    snapshot = await live_app.aget_state(config)
     messages = (snapshot.values or {}).get("messages", []) if snapshot else []
-    return [m for m in (_serialize_message(msg) for msg in messages) if m]
+    serialized = [m for m in (_serialize_message(msg) for msg in messages) if m]
+    # Egress boundary: the frontend/human sees real PII, never tokens.
+    return unmask_pii(thread_id, serialized)
 
 
 @asynccontextmanager
@@ -91,10 +97,24 @@ async def lifespan(app: FastAPI):
             f"{[t.name for t in live_mcp_tools]}"
         )
 
-        app.state.live_app = build_graph(
-            live_mcp_tools, checkpointer=MemorySaver()
+        # Redis-backed checkpointer so conversation state survives backend
+        # restarts and can be shared across multiple backend instances behind
+        # a load balancer. asetup() is idempotent — it creates the indices
+        # on first run and is a no-op afterwards.
+        checkpointer = await stack.enter_async_context(
+            AsyncRedisSaver.from_conn_string(os.environ["REDIS_URL"])
         )
-        yield
+        await checkpointer.asetup()
+
+        app.state.live_app = build_graph(
+            live_mcp_tools, checkpointer=checkpointer
+        )
+        try:
+            yield
+        finally:
+            # Ensure any buffered Langfuse spans reach the backend before
+            # the process exits; otherwise in-flight traces are dropped.
+            flush_langfuse()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -117,19 +137,25 @@ class ChatRequest(BaseModel):
 @app.post("/chat")
 async def chat(req: ChatRequest):
     live_app = app.state.live_app
-    config = {"configurable": {"thread_id": req.thread_id}}
-    state = {"messages": [HumanMessage(content=req.message)]}
+    config = with_tracing(
+        {"configurable": {"thread_id": req.thread_id}},
+        thread_id=req.thread_id,
+    )
+    # Ingress boundary: mask PII before the message enters the graph so the
+    # LLM and checkpointed state only ever see tokens.
+    masked_message = mask_pii(req.thread_id, req.message)
+    state = {"messages": [HumanMessage(content=masked_message)]}
 
-    # Run the graph to completion for this turn. MemorySaver persists the
-    # updated history keyed by thread_id.
+    # Run the graph to completion for this turn. The Redis checkpointer
+    # persists the updated history keyed by thread_id.
     await live_app.ainvoke(state, config=config)
 
-    return {"messages": _history_for_thread(live_app, req.thread_id)}
+    return {"messages": await _history_for_thread(live_app, req.thread_id)}
 
 
 @app.get("/history/{thread_id}")
 async def history(thread_id: str):
-    return {"messages": _history_for_thread(app.state.live_app, thread_id)}
+    return {"messages": await _history_for_thread(app.state.live_app, thread_id)}
 
 
 # Serve the frontend. `index.html` at /, everything else (app.js, styles.css)

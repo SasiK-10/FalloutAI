@@ -1,3 +1,4 @@
+# schemas.py
 """Shared Pydantic I/O schemas for the CPQ MCP tools.
 
 Input models (*Input) define what the LLM must pass to each tool.
@@ -143,7 +144,12 @@ class ServiceResult(BaseModel):
     error_code: Optional[ServiceErrorCode] = None
 
 
-ContactErrorCode = Literal["missing_field", "schema_mismatch", "dispatch_failed"]
+ContactErrorCode = Literal[
+    "missing_field",
+    "invalid_format",
+    "schema_mismatch",
+    "dispatch_failed",
+]
 
 
 class ContactResult(BaseModel):

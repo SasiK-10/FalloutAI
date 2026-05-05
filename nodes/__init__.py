@@ -1,3 +1,4 @@
+# nodes/__init__.py
 """CPQ graph nodes.
 
 Two nodes make up the graph:

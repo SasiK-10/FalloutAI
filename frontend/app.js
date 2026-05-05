@@ -1,3 +1,4 @@
+// frontend/app.js
 const messagesEl = document.getElementById("messages");
 const form = document.getElementById("composer");
 const input = document.getElementById("input");
@@ -134,8 +135,8 @@ input.addEventListener("keydown", (e) => {
 });
 
 resetBtn.addEventListener("click", () => {
-  // New thread id = fresh conversation on the backend too (MemorySaver
-  // keys by thread_id, so a new id means an empty history).
+  // New thread id = fresh conversation on the backend too (the Redis
+  // checkpointer keys by thread_id, so a new id means an empty history).
   localStorage.removeItem("cpq_thread_id");
   threadId = getThreadId();
   threadEl.textContent = threadId;

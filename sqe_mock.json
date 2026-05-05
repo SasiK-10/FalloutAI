@@ -1,29 +1,29 @@
 {
-  "4770 Teel Pkwy, Frisco, TX 75036": {
+  "4770 Teel Pkwy, Frisco TX 75034-2656": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "FIBER", "speed": 500 }
     ]
   },
-  "105 Decker Court, Irving, Dallas County, TX 75062": {
+  "105 Decker Ct, Irving TX 75062-2767": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "COPPER", "speed": 100 }
     ]
   },
-  "7421 Frankford Rd,Dallas,TX 75252 ": {
+  "7421 Frankford Rd, Dallas TX 75252-8152": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "FIBER", "speed": 800 }
     ]
   },
-  "3118 Timber Ridge Ln, Dallas, TX 75229": {
+  "2600 Tower Oaks Blvd, Rockville MD 20852-4218": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "FIBER", "speed": 1000 }
     ]
   },
-  "7423 Culebra Rd, San Antonio, TX 78251": {
+  "1401 Elm St, Dallas TX 75202-2910": {
     "status": "AVAILABLE",
     "products": [
       { "tech": "FIBER",  "speed": 500 },
